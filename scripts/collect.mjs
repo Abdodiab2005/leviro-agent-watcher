@@ -2,6 +2,7 @@
 // relay processes running now, and prints one JSON snapshot on stdout.
 // Every reader is read-only and fails soft: a missing CLI gives a note.
 import { execFileSync, spawn } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import {
   closeSync,
   existsSync,
@@ -22,9 +23,11 @@ import { basename, delimiter, join } from 'node:path'
 import { listProcesses, parseRelay } from './platform.mjs'
 
 const HOME = homedir()
+const CODEX_HOME = process.env.CODEX_HOME || join(HOME, '.codex')
 const NOW = Date.now()
 const HOUR = 3_600_000
 const TAIL_BYTES = 1_048_576
+const eventId = key => createHash('sha256').update(key).digest('hex').slice(0, 32)
 
 function tail(path, bytes = TAIL_BYTES) {
   const fd = openSync(path, 'r')
@@ -115,6 +118,7 @@ function codexRpc(timeoutMs = 12_000) {
 }
 
 async function codexLive(isBusy) {
+  if (process.env.AGENT_WATCH_CODEX_LIVE === '0') throw new Error('live read switched off')
   const cachePath = join(CACHE, 'codex-live.json')
   const maxAgeMs = isBusy ? 45_000 : 90_000
   if (NOW - mtime(cachePath) < maxAgeMs) return JSON.parse(readFileSync(cachePath, 'utf8'))
@@ -146,7 +150,7 @@ function codexWindows(snapshot, prefix) {
 // Fallback: the newest reading of each window across the latest rollout logs.
 // A newer window has a later `resets_at`, so that, not the file's age, picks it.
 function codexFromLogs(row) {
-  const root = join(HOME, '.codex', 'sessions')
+  const root = join(CODEX_HOME, 'sessions')
   if (!existsSync(root)) return { ...row, note: 'no ~/.codex/sessions' }
   const files = []
   for (let back = 0; back < 8; back += 1) {
@@ -193,7 +197,7 @@ function codexFromLogs(row) {
 // The plan claim of the login token: decoded here, never printed.
 function codexPlanFromLogin() {
   try {
-    const token = JSON.parse(readFileSync(join(HOME, '.codex', 'auth.json'), 'utf8')).tokens?.id_token
+    const token = JSON.parse(readFileSync(join(CODEX_HOME, 'auth.json'), 'utf8')).tokens?.id_token
     const claims = JSON.parse(Buffer.from(token.split('.')[1], 'base64url').toString('utf8'))
     return planName(claims['https://api.openai.com/auth']?.chatgpt_plan_type)
   } catch {
@@ -203,7 +207,7 @@ function codexPlanFromLogin() {
 
 async function codex(runs) {
   const row = { id: 'codex', name: 'Codex', windows: [] }
-  row.lastActiveAt = mtime(join(HOME, '.codex', 'history.jsonl')) || undefined
+  row.lastActiveAt = mtime(join(CODEX_HOME, 'history.jsonl')) || undefined
   let live
   try {
     live = await codexLive(runs.some(run => run.agent === 'codex'))
@@ -504,14 +508,14 @@ function readJson(path, fallback) {
 }
 
 function writeJson(path, value) {
-  mkdirSync(CACHE, { recursive: true })
+  mkdirSync(CACHE, { recursive: true, mode: 0o700 })
   const draft = `${path}.${process.pid}`
-  writeFileSync(draft, JSON.stringify(value))
+  writeFileSync(draft, JSON.stringify(value), { mode: 0o600 })
   try {
     renameSync(draft, path)
   } catch {
     // Windows refuses to replace a file another process has open: write in place.
-    writeFileSync(path, JSON.stringify(value))
+    writeFileSync(path, JSON.stringify(value), { mode: 0o600 })
     rmSync(draft, { force: true })
   }
 }
@@ -527,9 +531,12 @@ function claim(key) {
 }
 
 function pruneClaims() {
-  for (const entry of list(CLAIMS)) {
-    const path = join(CLAIMS, entry.name)
-    if (NOW - mtime(path) > 8 * DAY) rmSync(path, { force: true })
+  for (const dir of [CLAIMS, join(CACHE, 'deliveries')]) {
+    for (const entry of list(dir)) {
+      const path = join(dir, entry.name)
+      // Keep in-flight leases until delivery.mjs expires them after 2m.
+      if (NOW - mtime(path) > 8 * DAY) rmSync(path, { force: true })
+    }
   }
 }
 
@@ -607,25 +614,26 @@ function limitAlerts(rows, outAts) {
       const mine = (state[key] ??= { episode: 0, warned: false })
       const reset = window.resetsAt === undefined ? '' : `, resets in ${span(window.resetsAt - NOW)}`
       if (window.percentUsed >= WARN_PERCENT) {
-        if (!mine.warned && claim(`warn-${row.id}-${window.label}-${mine.episode}`)) {
-          alerts.push({ kind: 'limit', title: 'Usage limit close', body: `${row.name} ${window.label} limit at ${Math.round(window.percentUsed)}%${reset}` })
-        }
         mine.warned = true
+        // Offered on every poll while the window stays past WARN_PERCENT; the
+        // id holds for the whole episode, so delivery sends it once.
+        alerts.push({
+          id: eventId(`warn:${row.id}:${window.label}:${mine.episode}`),
+          kind: 'limit', title: 'Usage limit close',
+          body: `${row.name} ${window.label} limit at ${Math.round(window.percentUsed)}%${reset}`,
+        })
       } else if (window.percentUsed < WARN_PERCENT - 10 && mine.warned) {
         mine.warned = false
         mine.episode += 1
       }
       const outAt = outAts[key]
       const instance = window.resetsAt === undefined ? undefined : Math.floor(window.resetsAt / HOUR)
-      if (outAt !== undefined && instance !== undefined && window.percentUsed >= 50 && window.percentUsed < WARN_PERCENT && mine.forecast !== instance) {
-        mine.forecast = instance
-        if (claim(`forecast-${row.id}-${window.label}-${instance}`)) {
-          alerts.push({
-            kind: 'limit',
-            title: 'Usage limit forecast',
-            body: `${row.name} ${window.label} runs out in ~${span(outAt - NOW)} at this pace${reset}`,
-          })
-        }
+      if (outAt !== undefined && instance !== undefined && window.percentUsed >= 50 && window.percentUsed < WARN_PERCENT) {
+        alerts.push({
+          id: eventId(`forecast:${row.id}:${window.label}:${instance}`),
+          kind: 'limit', title: 'Usage limit forecast',
+          body: `${row.name} ${window.label} runs out in ~${span(outAt - NOW)} at this pace${reset}`,
+        })
       }
     }
   }
@@ -659,7 +667,14 @@ function claudePlan() {
 function claudeWindows() {
   const at = process.argv.indexOf('--claude')
   try {
-    return at < 0 ? [] : JSON.parse(process.argv[at + 1] ?? '[]')
+    if (at >= 0) {
+      const windows = JSON.parse(process.argv[at + 1] ?? '[]')
+      try { writeJson(join(CACHE, 'claude-usage.json'), { at: NOW, windows }) } catch { /* cache is optional */ }
+      return windows
+    }
+    const saved = readJson(join(CACHE, 'claude-usage.json'), {})
+    return NOW - saved.at < 10 * 60_000 && Array.isArray(saved.windows)
+      ? saved.windows.filter(window => window.resetsAt === undefined || window.resetsAt > NOW) : []
   } catch {
     return []
   }
@@ -689,27 +704,35 @@ for (const one of delegates) {
 
 const alerts = []
 let outAts = {}
+const claude = { id: 'claude', name: 'Claude', windows: claudeWindows() }
 try {
   pruneClaims()
-  if (error === undefined) {
-    for (const done of endedRuns(running)) {
-      // A completed run under a minute was watched start to end: no alert for it.
-      if (done.status === 'completed' && done.endedAt - done.startedAt < 60_000) continue
-      const files = done.files === undefined ? '' : ` · ${done.files} file${done.files === 1 ? '' : 's'}`
-      alerts.push({
-        kind: 'relay',
-        title: `${done.agent} ${done.status}`,
-        body: `${done.repo} · ${done.brief}${files} · ${span(done.endedAt - done.startedAt)}`,
-      })
-    }
+  if (error === undefined) endedRuns(running)
+  // Re-offer recent completions instead of claiming a notification before
+  // sending it. Per-channel receipts suppress repeat delivery.
+  for (const done of readJson(FINISHED, []).filter(one => NOW - one.endedAt < HOUR).slice(0, 10)) {
+    // A completed run under a minute was watched start to end: no alert for it.
+    if (done.status === 'completed' && done.endedAt - done.startedAt < 60_000) continue
+    const files = done.files === undefined ? '' : ` · ${done.files} file${done.files === 1 ? '' : 's'}`
+    alerts.push({
+      id: eventId(`ended:${done.agent}:${done.repo}:${done.brief}:${done.startedAt}`),
+      kind: 'relay',
+      title: `${done.agent} ${done.status}`,
+      body: `${done.repo} · ${done.brief}${files} · ${span(done.endedAt - done.startedAt)}`,
+    })
   }
   for (const run of running) {
     const idleMs = NOW - run.progressAt
-    if (NOW - run.startedAt >= STALL_MS && idleMs >= STALL_MS && claim(`stuck-${runKey(run)}`)) {
-      alerts.push({ kind: 'relay', title: `${run.agent} may be stuck`, body: `${run.repo} · ${run.brief}: no file change for ${span(idleMs)}` })
+    // One alert per relay: the id leaves out the progress time, which moves.
+    if (NOW - run.startedAt >= STALL_MS && idleMs >= STALL_MS) {
+      alerts.push({
+        id: eventId(`stuck:${runKey(run)}:${run.startedAt}`),
+        kind: 'relay', title: `${run.agent} may be stuck`,
+        body: `${run.repo} · ${run.brief}: no file change for ${span(idleMs)}`,
+      })
     }
   }
-  const rows = [{ id: 'claude', name: 'Claude', windows: claudeWindows() }, ...agents]
+  const rows = [claude, ...agents]
   outAts = forecasts(rows)
   alerts.push(...limitAlerts(rows, outAts))
 } catch (failure) {
@@ -722,4 +745,18 @@ try {
 } catch {
   // The pane draws Claude without a plan.
 }
-process.stdout.write(JSON.stringify({ at: NOW, agents, delegates, runs: running, finished, forecasts: outAts, alerts, error, claudePlan: claudePlanName }))
+const snapshot = {
+  at: NOW,
+  claude: { ...claude, plan: claudePlanName },
+  agents,
+  delegates,
+  disabled: [...disabled],
+  runs: running,
+  finished,
+  forecasts: outAts,
+  alerts,
+  error,
+  claudePlan: claudePlanName,
+}
+try { writeJson(join(CACHE, 'snapshot.json'), snapshot) } catch { /* a read-only cache must not hide the reading */ }
+process.stdout.write(JSON.stringify(snapshot))

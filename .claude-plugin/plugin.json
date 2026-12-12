@@ -1,12 +1,12 @@
 {
-  "name": "agent-watch",
-  "version": "0.5.0",
-  "description": "Side pane with the plan and the 5-hour and weekly limits of Claude, Codex, Antigravity and Grok, running delegate relays, the plan, and desktop, ntfy and Telegram alerts",
+  "name": "leviro-agent-watcher",
+  "version": "0.6.0",
+  "description": "Side pane with the plan and the 5-hour and weekly limits of Claude, Codex, Antigravity and Grok, delegation switches per agent, running delegate relays, the plan, and desktop, ntfy and Telegram alerts",
   "author": {
     "name": "Abdodiab2005"
   },
-  "homepage": "https://github.com/Abdodiab2005/claude-agent-watch",
-  "repository": "https://github.com/Abdodiab2005/claude-agent-watch",
+  "homepage": "https://github.com/Abdodiab2005/leviro-agent-watcher",
+  "repository": "https://github.com/Abdodiab2005/leviro-agent-watcher",
   "license": "MIT",
   "keywords": [
     "usage",

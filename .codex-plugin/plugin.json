@@ -1,0 +1,17 @@
+{
+  "name": "leviro-agent-watcher",
+  "version": "0.6.0",
+  "description": "Usage limits, delegate relays, plans, subagents and alerts for Codex and Claude Code",
+  "author": {
+    "name": "Abdodiab2005"
+  },
+  "homepage": "https://github.com/Abdodiab2005/leviro-agent-watcher",
+  "repository": "https://github.com/Abdodiab2005/leviro-agent-watcher",
+  "license": "MIT",
+  "skills": "./codex-skills/",
+  "hooks": "./hooks/codex.json",
+  "interface": {
+    "displayName": "Leviro Agent Watcher",
+    "shortDescription": "Agent usage, running work and alerts"
+  }
+}

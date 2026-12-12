@@ -1,5 +1,6 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register, SessionRateLimit } from 'claude-code'
+import { routeCheck as checkRoute } from '../scripts/routing.mjs'
 
 import type {
   AgentRow,
@@ -14,8 +15,8 @@ import type {
   SubagentRun,
 } from '../types'
 
-const PANE = 'agent-watch'
-const TITLE = 'Agents'
+const PANE = 'leviro-agent-watcher'
+const TITLE = 'Leviro Agent Watcher'
 const POLL_MS = 30_000
 // A main turn shorter than this ends while the person still watches.
 const FINISH_ALERT_MS = 90_000
@@ -28,19 +29,18 @@ const WARN_PERCENT = 90
 // The Claude desktop app's icon, found by name in the icon theme where it is installed.
 const ICON = 'claude-desktop'
 const BUSY: readonly string[] = ['pending', 'running', 'waiting']
-const RELAY = /\b([a-z]+)-delegate[\\/]scripts[\\/]relay\.mjs\b/
 const STALL_MS = 20 * 60_000
 
 // Each shape tag declines what an earlier version of the mod stored.
-const snapshot = atom({ plugin: 'agent-watch', key: 'snapshot' } as const, null, { shape: 'snapshot-1' })
-const claude = atom({ plugin: 'agent-watch', key: 'claude' } as const, [], { shape: 'claude-1' })
-const plan = atom({ plugin: 'agent-watch', key: 'plan' } as const, [], { shape: 'plan-1' })
-const subagents = atom({ plugin: 'agent-watch', key: 'subagents' } as const, [], { shape: 'subagents-1' })
-const disabledAgents = atom({ plugin: 'agent-watch', key: 'disabledAgents' } as const, [] as string[], {
+const snapshot = atom({ plugin: 'leviro-agent-watcher', key: 'snapshot' } as const, null, { shape: 'snapshot-1' })
+const claude = atom({ plugin: 'leviro-agent-watcher', key: 'claude' } as const, [], { shape: 'claude-1' })
+const plan = atom({ plugin: 'leviro-agent-watcher', key: 'plan' } as const, [], { shape: 'plan-1' })
+const subagents = atom({ plugin: 'leviro-agent-watcher', key: 'subagents' } as const, [], { shape: 'subagents-1' })
+const disabledAgents = atom({ plugin: 'leviro-agent-watcher', key: 'disabledAgents' } as const, [] as string[], {
   shape: 'disabled-agents-1',
 })
-const isNotifying = atom({ plugin: 'agent-watch', key: 'isNotifying' } as const, true)
-const alertPrefs = atom({ plugin: 'agent-watch', key: 'alerts' } as const, { channels: [], off: [] } as AlertPrefs, {
+const isNotifying = atom({ plugin: 'leviro-agent-watcher', key: 'isNotifying' } as const, true)
+const alertPrefs = atom({ plugin: 'leviro-agent-watcher', key: 'alerts' } as const, { channels: [], off: [] } as AlertPrefs, {
   shape: 'alerts-1',
 })
 
@@ -135,7 +135,7 @@ function windowsToast(title: string, body: string): string {
 // The desktop's own notifications: notify-send on Linux (with the Claude
 // desktop app's icon where installed), osascript on macOS, a toast on
 // Windows. Where that fails, the person's Claude Code channel takes it.
-async function desktop($: EngineInterface, title: string, body: string): Promise<void> {
+async function desktop($: EngineInterface, title: string, body: string): Promise<boolean> {
   const os = await hostPlatform($)
   const argv =
     os === 'darwin'
@@ -155,15 +155,15 @@ async function desktop($: EngineInterface, title: string, body: string): Promise
         : ['notify-send', '--app-name=Claude Code', `--icon=${ICON}`, title, body]
   try {
     const sent = await $.process.run(argv, { timeoutMs: 10_000 })
-    if (sent.exitCode === 0) return
+    if (sent.exitCode === 0) return true
   } catch {
     // The tool is missing on this host: fall through to the engine's channel.
   }
-  await $.ui.notify(body, { title }).catch(() => undefined)
+  return $.ui.notify(body, { title }).then(() => true).catch(() => false)
 }
 
-// Phone alerts go to an ntfy topic URL (/agent-watch-phone) and to a Telegram
-// chat (/agent-watch-telegram). Both are kept in
+// Phone alerts go to an ntfy topic URL (/leviro-agent-watcher-phone) and to a Telegram
+// chat (/leviro-agent-watcher-telegram). Both are kept in
 // ~/.config/agent-watch/config.json so every session and copy reads them. The
 // tokens are not: they are the manifest's sensitive options `ntfyToken` and
 // `telegramBotToken`, which Claude Code keeps in its secure storage and hands
@@ -213,7 +213,7 @@ async function writeConfig($: EngineInterface, config: Config): Promise<void> {
 async function phone($: EngineInterface, url: string, title: string, body: string): Promise<number> {
   // An HTTP header carries ASCII only; the body takes any text.
   const headers: Record<string, string> = {
-    Title: title.replace(/[^\x20-\x7e]/g, '').trim() || 'agent-watch',
+    Title: title.replace(/[^\x20-\x7e]/g, '').trim() || 'leviro-agent-watcher',
     Tags: 'robot',
   }
   if (ntfyToken !== undefined) headers.Authorization = `Bearer ${ntfyToken}`
@@ -228,11 +228,11 @@ async function ntfySetup($: EngineInterface, server: string, topic: string): Pro
     `${server} asks for a login to publish to ${topic}.`,
     '1. On the server, give a user write access to the topic and create a token for it:',
     `   ntfy access <user> ${topic} rw`,
-    '   ntfy token add --label=agent-watch <user>',
+    '   ntfy token add --label=leviro-agent-watcher <user>',
     '2. Save the token (tk_...) in Claude Code secure storage. In your own terminal (not in a Claude prompt), run this and paste the token at the hidden prompt:',
     await saveLine($, 'ntfyToken', 'ntfy token'),
-    '   Or open /plugin, then agent-watch, then Configure.',
-    '3. Run /reload-plugins, then /agent-watch-phone test.',
+    '   Or open /plugin, then leviro-agent-watcher, then Configure.',
+    '3. Run /reload-plugins, then /leviro-agent-watcher-phone test.',
     `In the ntfy app, add the same user under Settings, Manage users, for ${server}, so the app can read the topic.`,
   ].join('\n')
 }
@@ -301,24 +301,68 @@ async function toggleAlert($: EngineInterface, id: string): Promise<void> {
   await refreshAlerts($)
 }
 
+// The collector offers stable event ids on every poll. Acquire a machine-wide
+// lease for each enabled channel and mark it sent only after delivery succeeds.
+// Failed/disabled channels remain eligible on the next poll; the other
+// channels are not sent again. A crashed sender's lease expires after 2m.
+async function deliverOnce(
+  $: EngineInterface,
+  id: string | undefined,
+  channel: string,
+  destination: string,
+  send: () => Promise<boolean>,
+): Promise<boolean> {
+  if (id === undefined) return send().catch(() => false)
+  const script = `${$.plugin.root}/scripts/delivery.mjs`
+  const key = `${id}:${channel}:${destination}`
+  const reserved = await $.process.run(['node', script, 'acquire', key], { timeoutMs: 5_000 }).catch(() => undefined)
+  const lease = reserved?.exitCode === 0 ? reserved.stdout.trim().match(/^lease:([\w-]+)$/)?.[1] : undefined
+  if (lease === undefined) return false
+
+  let success = false
+  try { success = await send() } catch { /* retry on the next poll */ }
+  await $.process.run(['node', script, success ? 'commit' : 'release', key, lease], { timeoutMs: 5_000 })
+    .catch(() => undefined)
+  return success
+}
+
 const lastSent = new Map<string, number>()
 const lastOfKind = new Map<AlertKind, number>()
 
-async function alert($: EngineInterface, kind: AlertKind, title: string, body: string): Promise<void> {
-  if (!(await read($, isNotifying))) return
+async function alert(
+  $: EngineInterface,
+  kind: AlertKind,
+  title: string,
+  body: string,
+  id?: string,
+): Promise<boolean> {
+  if (!(await read($, isNotifying))) return false
   const { ntfyUrl, telegramChatId, off = [] } = await readConfig($)
-  if (off.includes(kind)) return
-  const now = await $.clock.now()
-  const same = `${kind}|${title}|${body}`
-  if (now - (lastSent.get(same) ?? -Infinity) < REPEAT_MS) return
-  if (now - (lastOfKind.get(kind) ?? -Infinity) < KIND_GAP_MS[kind]) return
-  lastSent.set(same, now)
-  lastOfKind.set(kind, now)
-  await Promise.all([
-    off.includes('desktop') ? undefined : desktop($, title, body),
-    ntfyUrl === undefined || off.includes('ntfy') ? undefined : phone($, ntfyUrl, title, body),
-    telegramChatId === undefined || off.includes('telegram') ? undefined : telegram($, telegramChatId, title, body),
-  ])
+  if (off.includes(kind)) return false
+  if (id === undefined) {
+    // An alert with no collector id (a question, a finished turn) has no delivery
+    // receipt: a burst is one ping, and the same text is not sent again soon.
+    const now = await $.clock.now()
+    const same = `${kind}|${title}|${body}`
+    if (now - (lastSent.get(same) ?? -Infinity) < REPEAT_MS) return false
+    if (now - (lastOfKind.get(kind) ?? -Infinity) < KIND_GAP_MS[kind]) return false
+    lastSent.set(same, now)
+    lastOfKind.set(kind, now)
+  }
+  const tasks: Promise<boolean>[] = []
+  if (!off.includes('desktop')) {
+    tasks.push(deliverOnce($, id, 'desktop', 'local', () => desktop($, title, body)))
+  }
+  if (ntfyUrl !== undefined && !off.includes('ntfy')) {
+    tasks.push(deliverOnce($, id, 'ntfy', ntfyUrl, async () => {
+      const status = await phone($, ntfyUrl, title, body)
+      return status >= 200 && status < 300
+    }))
+  }
+  if (telegramChatId !== undefined && telegramToken !== undefined && !off.includes('telegram')) {
+    tasks.push(deliverOnce($, id, 'telegram', telegramChatId, () => telegram($, telegramChatId, title, body)))
+  }
+  return (await Promise.all(tasks)).some(Boolean)
 }
 
 // The id `claude plugin configure` takes: the installed entry that reads this
@@ -334,7 +378,7 @@ async function pluginId($: EngineInterface): Promise<string> {
   } catch {
     // No claude on PATH: name the GitHub install.
   }
-  return `${$.plugin.name}@claude-agent-watch`
+  return `${$.plugin.name}@leviro-agent-watcher`
 }
 
 async function telegramSetup($: EngineInterface): Promise<string> {
@@ -344,70 +388,16 @@ async function telegramSetup($: EngineInterface): Promise<string> {
     '1. In Telegram, open @BotFather, send /newbot, and copy the token it gives you.',
     '2. Save the token in Claude Code secure storage. In your own terminal (not in a Claude prompt), run this and paste the token at the hidden prompt:',
     save,
-    '   Or open /plugin, then agent-watch, then Configure.',
-    '3. Run /reload-plugins, send /start to your bot in Telegram, then run /agent-watch-telegram again.',
+    '   Or open /plugin, then leviro-agent-watcher, then Configure.',
+    '3. Run /reload-plugins, send /start to your bot in Telegram, then run /leviro-agent-watcher-telegram again.',
   ].join('\n')
-}
-
-// The windows a relay of this agent spends: an agy model draws on its group.
-function spentBy(row: AgentRow, model?: string): LimitWindow[] {
-  if (row.id !== 'agy') return row.windows
-  const group =
-    model === undefined
-      ? undefined
-      : /claude|gpt/i.test(model)
-        ? 'Claude/GPT'
-        : /argon/i.test(model)
-          ? 'Argon'
-          : /gemini/i.test(model)
-            ? 'Gemini'
-            : undefined
-  return row.windows.filter(window =>
-    group === undefined ? !window.label.startsWith('Argon') : window.label.startsWith(`${group} `),
-  )
 }
 
 // A relay dispatch to an agent past WARN_PERCENT is refused with the agents
 // that have room; AGENT_WATCH_ALLOW=1 in the command lets it through.
 async function routeCheck($: EngineInterface, command: string): Promise<string | undefined> {
-  const match = RELAY.exec(command)
-  if (match === null || /\s--help\b/.test(command)) return undefined
-  const snap = await read($, snapshot)
-  const now = await $.clock.now()
-  // A switch in the pane is the person's decision: AGENT_WATCH_ALLOW does not lift it.
   const { disabledAgents: off = [] } = await readConfig($)
-  if (off.includes(match[1])) {
-    const names = new Map((snap?.delegates ?? []).map(one => [one.id, one.name]))
-    const enabled = (snap?.delegates ?? []).filter(one => one.hasCli && !off.includes(one.id)).map(one => one.name)
-    return [
-      `agent-watch stopped this dispatch: ${names.get(match[1]) ?? match[1]} is switched off for delegation.`,
-      enabled.length > 0 ? `Enabled agents: ${enabled.join(', ')}. Dispatch to one of them, or ask the user.` : 'No agent is enabled; ask the user.',
-      'The user turns it back on with its button in the Delegation row of the Agents pane.',
-    ].join(' ')
-  }
-  if (/\bAGENT_WATCH_ALLOW=1\b/.test(command)) return undefined
-  if (snap === null || now - snap.at > 10 * 60_000) return undefined
-  const row = snap.agents.find(one => one.id === match[1])
-  if (row === undefined) return undefined
-  const model = /--model\s+(?:"([^"]*)"|'([^']*)'|(\S+))/.exec(command)
-  const full = spentBy(row, model?.[1] ?? model?.[2] ?? model?.[3]).filter(one => one.percentUsed >= WARN_PERCENT)
-  const worst = full.sort((a, b) => b.percentUsed - a.percentUsed)[0]
-  if (worst === undefined) return undefined
-
-  const room = snap.agents
-    .filter(one => one.id !== row.id)
-    .map(one => ({ name: one.name, top: Math.max(-1, ...spentBy(one).map(window => window.percentUsed)) }))
-    .filter(one => one.top >= 0 && one.top < WARN_PERCENT)
-    .sort((a, b) => a.top - b.top)
-    .map(one => `${one.name} (${Math.round(one.top)}% used)`)
-  const reset = worst.resetsAt === undefined ? '' : `, resets in ${span(worst.resetsAt - now)}`
-  return [
-    `agent-watch stopped this dispatch: ${row.name} ${worst.label} limit is at ${Math.round(worst.percentUsed)}%${reset}.`,
-    room.length > 0
-      ? `Agents with room: ${room.join(', ')}. Dispatch to one of them, or ask the user.`
-      : 'No other agent has room; ask the user.',
-    `To dispatch to ${row.name} anyway, prefix the command with AGENT_WATCH_ALLOW=1.`,
-  ].join(' ')
+  return checkRoute(command, await read($, snapshot), await $.clock.now(), off)
 }
 
 async function collect($: EngineInterface): Promise<void> {
@@ -439,7 +429,7 @@ async function collect($: EngineInterface): Promise<void> {
     await update($, snapshot, () => kept)
     // The collector claimed these for this session alone: send each once.
     for (const one of alerts) {
-      await alert($, one.kind ?? 'relay', one.title, one.body)
+      if (await alert($, one.kind ?? 'relay', one.title, one.body, one.id)) $.ui.toast(one.body)
     }
 
     await refreshAlerts($)
@@ -459,16 +449,16 @@ export const register: Register = (on, options) => {
 
   on('session.start', async ($, e, next) => {
     await $.command.register({
-      name: 'agent-watch',
+      name: 'leviro-agent-watcher',
       description: 'Open the Agents pane: usage limits, running relays, the plan',
     })
     await $.command.register({
-      name: 'agent-watch-phone',
+      name: 'leviro-agent-watcher-phone',
       description: 'Send alerts to your phone through ntfy: no argument sets up a topic; off, test, a topic or a URL',
       argumentHint: '[off | test | <topic> | <url>]',
     })
     await $.command.register({
-      name: 'agent-watch-telegram',
+      name: 'leviro-agent-watcher-telegram',
       description: 'Send alerts to Telegram: no argument finds your chat; off, test, or a chat id',
       argumentHint: '[off | test | <chat id>]',
     })
@@ -484,14 +474,14 @@ export const register: Register = (on, options) => {
     return next(e)
   })
 
-  on('command.run', { command: 'agent-watch' }, async $ => {
+  on('command.run', { command: 'leviro-agent-watcher' }, async $ => {
     const opened = await $.ui.open({ id: PANE, title: TITLE })
     void collect($)
 
     return { text: opened.isPlaced ? 'Agents pane opened.' : `Agents pane waits: ${opened.reason}` }
   })
 
-  on('command.run', { command: 'agent-watch-phone' }, async ($, e) => {
+  on('command.run', { command: 'leviro-agent-watcher-phone' }, async ($, e) => {
     const arg = e.args.trim()
     const config = await readConfig($)
     if (arg === 'off') {
@@ -503,14 +493,14 @@ export const register: Register = (on, options) => {
     if (/^https?:\/\/\S+\/[\w-]{1,64}$/.test(arg)) url = arg
     else if (/^[\w-]{1,64}$/.test(arg) && arg !== 'test') url = `https://ntfy.sh/${arg}`
     else if (arg !== '' && arg !== 'test') return { text: `Not an ntfy topic name or topic URL: ${arg}` }
-    url ??= `https://ntfy.sh/agent-watch-${crypto.randomUUID().replace(/-/g, '').slice(0, 20)}`
+    url ??= `https://ntfy.sh/leviro-agent-watcher-${crypto.randomUUID().replace(/-/g, '').slice(0, 20)}`
     const chosen = url
     await writeConfig($, { ...config, ntfyUrl: chosen })
     await refreshAlerts($)
     const status = await phone(
       $,
       chosen,
-      'agent-watch',
+      'leviro-agent-watcher',
       'Phone alerts work: questions, finished turns, relays and limits arrive here.',
     )
     const cut = chosen.lastIndexOf('/')
@@ -534,12 +524,12 @@ export const register: Register = (on, options) => {
         `Phone alerts go to ${chosen}: ${outcome}.`,
         `On your phone, install the ntfy app, tap +, and subscribe to the topic ${chosen.slice(cut + 1)}${server === 'https://ntfy.sh' ? '' : ` on the server ${server}`}.`,
         'Anyone who knows the topic name can read these alerts, so keep it private.',
-        'Run /agent-watch-phone off to stop them.',
+        'Run /leviro-agent-watcher-phone off to stop them.',
       ].join('\n'),
     }
   })
 
-  on('command.run', { command: 'agent-watch-telegram' }, async ($, e) => {
+  on('command.run', { command: 'leviro-agent-watcher-telegram' }, async ($, e) => {
     const arg = e.args.trim()
     const config = await readConfig($)
     if (arg === 'off') {
@@ -566,7 +556,7 @@ export const register: Register = (on, options) => {
       const chat = chats.reverse().find(one => one.type === 'private') ?? chats[0]
       if (chat === undefined) {
         return {
-          text: `No message to ${bot} found yet. Send /start to ${bot} in Telegram, then run /agent-watch-telegram again.`,
+          text: `No message to ${bot} found yet. Send /start to ${bot} in Telegram, then run /leviro-agent-watcher-telegram again.`,
         }
       }
       chatId = String(chat.id)
@@ -576,13 +566,13 @@ export const register: Register = (on, options) => {
     const isSent = await telegram(
       $,
       chatId,
-      'agent-watch',
+      'leviro-agent-watcher',
       'Telegram alerts work: questions, finished turns, relays and limits arrive here.',
     )
     return {
       text: [
         `Telegram alerts go to chat ${chatId} through ${bot}: ${isSent ? 'a test message was sent' : 'the test message failed to send'}.`,
-        'Run /agent-watch-telegram off to stop them.',
+        'Run /leviro-agent-watcher-telegram off to stop them.',
       ].join('\n'),
     }
   })
@@ -689,7 +679,7 @@ export const register: Register = (on, options) => {
   on('turn.complete', async ($, e, next) => {
     const done = await next(e)
     if (e.agentId === undefined && !e.isAborted && e.durationMs >= FINISH_ALERT_MS) {
-      void alert($, 'done', `Claude finished (${span(e.durationMs)})`, firstLine(e.answer) || 'The turn ended.')
+      void alert($, 'done', `Claude finished (${span(e.durationMs)})`, 'The turn ended. Open Claude Code to review the response.')
     }
 
     return done
