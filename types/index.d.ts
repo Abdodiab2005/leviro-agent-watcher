@@ -1,4 +1,4 @@
-/** One usage window: `5h`, `week`, or `quota` for a spent Antigravity quota. */
+/** One usage window: `5h`, `week`, or `quota` for an account that hit a limit with no meter. */
 export type LimitWindow = { label: string; percentUsed: number; resetsAt?: number; windowMs?: number }
 
 /** One agent's row: its windows, or a note where the CLI keeps none. */
@@ -6,10 +6,15 @@ export type AgentRow = {
   id: string
   name: string
   windows: LimitWindow[]
+  /** The subscription plan, where the agent reports one (`Plus`, `Pro`, `Max 5x`, `Free`). */
+  plan?: string
   note?: string
   lastActiveAt?: number
   isBlocked?: boolean
 }
+
+/** An agent that has a `<agent>-delegate` skill on this machine, and whether its CLI is installed. */
+export type DelegateAgent = { id: string; name: string; hasCli: boolean }
 
 /** A delegate relay process running now, from `ps`. */
 export type RelayRun = {
@@ -52,11 +57,15 @@ export type Snapshot = {
   /** Claude's last engine reading, shared locally with the Codex view for 10m. */
   claude?: AgentRow
   agents: AgentRow[]
+  /** Every agent with a delegate skill, enabled or not. */
+  delegates?: DelegateAgent[]
   runs: RelayRun[]
   /** Relays that ended in the last hour, newest first, 3 at most. */
   finished?: FinishedRun[]
   /** When a window reaches 100% at its average pace since it opened, by `<agent id>|<label>`; only where that is before it resets. */
   forecasts?: Record<string, number>
+  /** Claude's own plan, read from the sign-in. */
+  claudePlan?: string
   alerts?: Alert[]
   error?: string
 }
@@ -82,6 +91,8 @@ declare module 'claude-code' {
       isNotifying: boolean
       /** The alert channels set up besides the desktop (`ntfy`, `telegram`) and the switches turned off. */
       alerts: Shaped<AlertPrefs>
+      /** Ids of the agents switched off for delegation. */
+      disabledAgents: Shaped<string[]>
     }
   }
 }

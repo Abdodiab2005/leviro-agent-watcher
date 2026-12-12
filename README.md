@@ -5,8 +5,9 @@ and hand implementation to other coding agents through the `*-delegate`
 skills. Claude Code gets a pane beside the chat. Codex gets a `leviro-agent-watcher`
 skill and a live monitor you can run in an adjacent terminal. They show:
 
-- **Limits**: the 5-hour and weekly usage of each agent, with a bar, the time
-  until the window resets, and a forecast (`⚠ out 2d7h`) when the average
+- **Limits**: the 5-hour and weekly usage of each agent, with its plan
+  (`Codex · Plus`, `Claude · Max 5x`), a bar, the time until the window
+  resets, and a forecast (`⚠ out 2d7h`) when the average
   pace since the window opened, idle hours included, would use it up before it
   resets. A window less than a fifth gone gets no forecast yet, and
   Antigravity's buckets, which refill as they go, get none.
@@ -20,22 +21,36 @@ skill and a live monitor you can run in an adjacent terminal. They show:
 It also sends alerts, to the desktop and optionally to your phone through
 [ntfy](https://ntfy.sh), a Telegram bot, or both, when:
 
-- Claude or Codex asks you a question or needs a permission;
-- Claude or Codex finishes a turn that took 15 seconds or more (the notification does not include the answer);
-- a relay finishes, or seems stuck (no file change for 20 minutes);
-- any limit passes 90%, or is forecast to run out before it resets.
+- Claude or Codex asks you a question or needs a permission (in Claude Code a
+  burst of prompts within 20 seconds is one alert);
+- Claude finishes a turn that took 90 seconds or more (at most one alert in 3
+  minutes), or Codex finishes a turn that took 15 seconds or more (the
+  notification does not include the answer);
+- a relay that ran a minute or more finishes, a relay fails at any length, or
+  a relay seems stuck (no file change for 20 minutes; one alert per relay);
+- a limit passes 90% (once until it falls under 80%), or is forecast to run
+  out before it resets (once per window).
 
-With several Claude sessions open, machine-wide alerts (relays and limits)
+In Claude Code the same title and text is not sent twice in 10 minutes. With
+several Claude sessions open, machine-wide alerts (relays and limits)
 are delivered once **per enabled channel**. If a channel is disabled or a
 delivery fails, that channel can retry on a later poll without resending to
 channels that succeeded. Delivery receipts and short-lived leases live in
 `~/.cache/agent-watch/deliveries/`. A crash between a successful network
 send and writing its receipt can rarely produce a duplicate.
 
+A **Delegation** row in the pane lists every agent that has a `<agent>-delegate`
+skill on the machine (in `~/.claude/skills` or `~/.agents/skills`), with a
+button to switch each one on or off. A switched-off agent is not dispatched to:
+the relay call is refused with the agents still enabled named, and
+`AGENT_WATCH_ALLOW=1` does not lift it. Its limits are not read either, so
+it costs no call. An agent whose CLI is not on `PATH` shows `(no CLI)`. The
+switches are kept in `~/.config/agent-watch/config.json` as `disabledAgents`.
+
 Finally, it routes delegated work by limits: when either host starts a relay for an
 agent whose limit is past 90%, the call is refused with a message naming the
 agents that still have room. Prefix the command with `AGENT_WATCH_ALLOW=1` to
-dispatch anyway.
+dispatch anyway (this lifts the limit check only, not a Delegation switch).
 
 ## Install
 
@@ -175,15 +190,29 @@ switches also apply in Claude's pane; its main on/off button is session-local.
 
 | Agent | Source |
 | --- | --- |
-| Claude | Claude Code's own rate-limit readings for the session (subscription accounts); shared locally with Codex for up to 10 minutes |
-| Codex | the `rate_limits` the Codex CLI writes into `~/.codex/sessions/**/rollout-*.jsonl` |
+| Claude | Claude Code's own rate-limit readings for the session (subscription accounts), shared locally with Codex for up to 10 minutes; the plan from `claude auth status` |
+| Codex | the live `account/rateLimits/read` of `codex app-server` (JSON-RPC on stdio), cached for 90 seconds (45 while a codex relay runs), with the plan and any limit-reached state; the newest window in the `~/.codex/sessions` logs when the live read fails, marked as a log reading |
 | Antigravity | `agy -p "/usage" --output-format json`, cached for 5 minutes (1 minute while an agy relay runs) |
-| Grok | the billing endpoint the Grok CLI itself calls, `https://cli-chat-proxy.grok.com/v1/billing?format=credits`, cached for 5 minutes |
+| Grok | the billing endpoint the Grok CLI itself calls, `https://cli-chat-proxy.grok.com/v1/billing?format=credits`, cached for 5 minutes; see below |
+
+Set `AGENT_WATCH_CODEX_LIVE=0` to skip the live Codex read and use the logs only.
+
+The Codex logs hold only the reading of the last model call, from whichever
+session wrote last, so they can be hours old; since 0.5.0 they are a fallback,
+not the source.
 
 The Grok reading uses the login token in `~/.grok/auth.json`. The token is read
 inside the collector process, sent only to xAI, and never printed or cached.
 The collector never refreshes it: when it has expired, the pane asks you to run
-`grok` once. The Grok endpoint is undocumented and may change without notice.
+`grok` once. Free Grok Build accounts get no usage percent from that endpoint:
+the pane then says there is no meter, and shows Grok as at its limit (`Free`,
+`limit reached`) for 30 minutes after a Grok relay ends on a usage-limit or too-many-requests error,
+which also makes dispatch to Grok refuse. The Grok endpoint is undocumented and
+may change without notice.
+
+OpenCode has no usage window to read (its models are billed by their own
+provider), so it has no limits row; its relays still appear under Running and
+send relay alerts.
 
 Relays are found by their process (`<agent>-delegate/scripts/relay.mjs`), and a
 finished relay's status and touched files come from the `result.json` in its

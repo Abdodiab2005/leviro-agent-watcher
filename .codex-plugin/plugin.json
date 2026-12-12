@@ -1,6 +1,6 @@
 {
   "name": "leviro-agent-watcher",
-  "version": "0.5.1",
+  "version": "0.6.0",
   "description": "Usage limits, delegate relays, plans, subagents and alerts for Codex and Claude Code",
   "author": {
     "name": "Abdodiab2005"

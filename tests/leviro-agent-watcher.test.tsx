@@ -500,3 +500,87 @@ test(
     expect(phones.at(-1)).toBe(`${own} | Claude asks | Ship it? | Bearer tk_test`)
   },
 )
+
+test('a burst of questions pings once, the same text never twice in 10 minutes, and a later one pings again', async ($, on) => {
+  const { clock, alerts } = host(on, [snapshot()])
+  await $.session.start(SESSION)
+  await clock.settle()
+
+  await $.tool.call(ask('First?'))
+  await $.tool.call(ask('Second?'))
+  await clock.settle()
+  expect(alerts).toEqual(['Claude asks | First?'])
+
+  await clock.advance(30_000)
+  await $.tool.call(ask('First?'))
+  await clock.settle()
+  expect(alerts).toHaveLength(1)
+
+  await $.tool.call(ask('Third?'))
+  await clock.settle()
+  expect(alerts).toEqual(['Claude asks | First?', 'Claude asks | Third?'])
+})
+
+test('a plan tier shows beside the agent, a blocked agent says so, and a long plan folds its finished steps', async ($, on) => {
+  const { clock } = host(on, [
+    snapshot({
+      claudePlan: 'Max 5x',
+      agents: [
+        { id: 'codex', name: 'Codex', plan: 'Plus', windows: [{ label: '5h', percentUsed: 84, resetsAt: NOW + HOUR }] },
+        { id: 'grok', name: 'Grok', plan: 'Free', isBlocked: true, windows: [{ label: 'quota', percentUsed: 100 }] },
+      ],
+    }),
+  ])
+  await $.session.start(SESSION)
+  await clock.settle()
+  await $.tool.call({
+    tool: 'TodoWrite',
+    todos: Array.from({ length: 14 }, (_, i) => ({
+      content: `Step ${i + 1}`,
+      activeForm: `Doing step ${i + 1}`,
+      status: i < 9 ? ('completed' as const) : i === 9 ? ('in_progress' as const) : ('pending' as const),
+    })),
+  })
+
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  const text = async (pattern: RegExp) => (await ui.find({ type: 'Text', text: pattern }))?.text
+  expect(await text(/Max 5x/)).toBe(' · Max 5x')
+  expect(await text(/Plus/)).toBe(' · Plus')
+  expect(await text(/Free/)).toBe(' · Free')
+  expect(await text(/limit reached/)).toBe('  limit reached')
+  expect(await text(/Step 1$/)).toBeUndefined()
+  expect(await text(/▶/)).toBe('  ▶ Doing step 10')
+  expect(await text(/more/)).toContain('more (9 done)')
+  await ui.unmount()
+})
+
+test('a delegation switch refuses the agent\'s relay, even with AGENT_WATCH_ALLOW, until it is switched back on', async ($, on) => {
+  const delegates = [
+    { id: 'codex', name: 'Codex', hasCli: true },
+    { id: 'grok', name: 'Grok', hasCli: true },
+    { id: 'opencode', name: 'OpenCode', hasCli: false },
+  ]
+  const { clock, writes } = host(on, [snapshot({ delegates })])
+  await $.session.start(SESSION)
+  await clock.settle()
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  for (const id of ['codex', 'grok', 'opencode']) expect((await ui.find({ key: `agent-${id}` }))?.text).toBeDefined()
+  expect((await ui.find({ key: 'agent-opencode' }))?.text).toContain('(no CLI)')
+  expect((await ui.find({ key: 'agent-grok' }))?.text).toContain('✓')
+
+  await ui.press({ key: 'agent-grok' })
+  expect(writes.at(-1)).toContain('"disabledAgents": [\n    "grok"\n  ]')
+  expect((await ui.find({ key: 'agent-grok' }))?.text).toContain('✗')
+
+  const relay = 'node /home/me/.claude/skills/grok-delegate/scripts/relay.mjs --brief b.txt --cd /repo'
+  const refused = await $.tool.call({ tool: 'Bash', command: relay })
+  expect(refused.deny).toContain('Grok is switched off for delegation')
+  expect(refused.deny).toContain('Enabled agents: Codex')
+  expect((await $.tool.call({ tool: 'Bash', command: `AGENT_WATCH_ALLOW=1 ${relay}` })).deny).toContain('switched off')
+  const other = await $.tool.call({ tool: 'Bash', command: `AGENT_WATCH_ALLOW=1 ${relay.replace('grok-delegate', 'codex-delegate')}` })
+  expect(other.deny).toBeUndefined()
+
+  await ui.press({ key: 'agent-grok' })
+  expect((await $.tool.call({ tool: 'Bash', command: relay })).deny).toBeUndefined()
+  await ui.unmount()
+})

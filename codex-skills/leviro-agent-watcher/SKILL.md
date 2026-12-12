@@ -15,6 +15,7 @@ service.
   absolute path to run in an adjacent terminal. It refreshes every 30 seconds;
   Ctrl-C stops it. Do not start an endless monitor in an agent tool call.
 - For alert switches, run `node <script> alerts on|off [target]` as requested.
+- To switch an agent on or off for delegation, run `node <script> agents on|off <agent>` (for example `agents off grok`); an agent that is off has its relay calls refused.
   Targets: `all`, `desktop`, `ntfy`, `telegram`, `ask`, `done`, `relay`, `limit`.
   The shared preferences also apply to Claude Code's per-kind/channel switches.
 - For phone setup, follow [the README](../../README.md#codex-phone-alerts).

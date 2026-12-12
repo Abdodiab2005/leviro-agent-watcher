@@ -238,7 +238,7 @@ Date.now = () => Number(process.env.AGENT_WATCH_TEST_NOW);
 globalThis.fetch = () => { throw new Error('test forbids network'); };
 syncBuiltinESMExports();\n`)
   const run = (at, args = []) => JSON.parse(execFileSync(process.execPath, ['--import', loader, join(root, 'scripts', 'collect.mjs'), ...args], {
-    encoding: 'utf8', env: { PATH: process.env.PATH, XDG_CACHE_HOME: cache, AGENT_WATCH_TEST_NOW: String(at) },
+    encoding: 'utf8', env: { PATH: process.env.PATH, XDG_CACHE_HOME: cache, AGENT_WATCH_TEST_NOW: String(at), AGENT_WATCH_CODEX_LIVE: '0' },
   }))
   const windows = [{ label: '5h', percentUsed: 40, resetsAt: NOW + 3_600_000, windowMs: 18_000_000 }]
   const first = run(NOW, ['--claude', JSON.stringify(windows)])
@@ -248,4 +248,27 @@ syncBuiltinESMExports();\n`)
   assert.deepEqual(run(NOW + 600_001).claude.windows, [])
   assert.equal(JSON.parse(readFileSync(join(cache, 'agent-watch', 'snapshot.json'))).at, NOW + 600_001)
   if (process.platform !== 'win32') assert.equal(statSync(join(cache, 'agent-watch', 'snapshot.json')).mode & 0o777, 0o600)
+})
+
+test('a switched-off agent is refused even with the override, the view lists the switches, and the CLI flips one', () => {
+  const snap = snapshot()
+  snap.delegates = [{ id: 'codex', name: 'Codex', hasCli: true }, { id: 'grok', name: 'Grok', hasCli: true }, { id: 'opencode', name: 'OpenCode', hasCli: false }]
+  snap.disabled = ['grok']
+  const command = 'node /skills/grok-delegate/scripts/relay.mjs --brief b --cd /repo'
+  assert.match(routeCheck(command, snap, NOW), /Grok is switched off.*Enabled agents: Codex/)
+  assert.match(routeCheck(`AGENT_WATCH_ALLOW=1 ${command}`, snap, NOW), /switched off/)
+  assert.match(routeCheck(command, null, NOW, ['grok']), /switched off/)
+  assert.equal(routeCheck(`AGENT_WATCH_ALLOW=1 ${command.replace('grok', 'codex')}`, snap, NOW), undefined)
+  const output = render(snap, [], NOW)
+  for (const expected of ['Delegation', 'Codex · on', 'Grok · off', 'OpenCode · on (no CLI)']) assert.ok(output.includes(expected), expected)
+
+  const home = mkdtempSync(join(tmpdir(), 'watch-agents-'))
+  const script = join(dirname(fileURLToPath(import.meta.url)), '..', 'scripts', 'codex.mjs')
+  const run = (...args) => execFileSync(process.execPath, [script, 'agents', ...args], { env: { ...process.env, HOME: home, USERPROFILE: home }, encoding: 'utf8' })
+  const file = join(home, '.config', 'agent-watch', 'config.json')
+  assert.equal(run('off', 'grok'), 'Delegation grok: off\n')
+  assert.deepEqual(JSON.parse(readFileSync(file, 'utf8')).disabledAgents, ['grok'])
+  run('on', 'grok')
+  assert.deepEqual(JSON.parse(readFileSync(file, 'utf8')).disabledAgents, [])
+  rmSync(home, { recursive: true, force: true })
 })

@@ -157,6 +157,13 @@ export function render(snapshot, active = [], now = Date.now()) {
   }
   if (!snapshot.runs.length && !active.some(session => session.agents.length)) lines.push('  none')
   for (const run of snapshot.finished ?? []) lines.push(`  ${text(run.agent)} ${text(run.status)} · ${text(run.repo)} · ${run.files ?? '?'} files`)
+  if (snapshot.delegates?.length) {
+    lines.push('', 'Delegation')
+    for (const one of snapshot.delegates) {
+      const isOff = snapshot.disabled?.includes(one.id)
+      lines.push(`  ${text(one.name)} · ${isOff ? 'off' : 'on'}${one.hasCli ? '' : ' (no CLI)'}`)
+    }
+  }
   lines.push('', 'Plan')
   for (const session of active.filter(session => session.plan.length)) {
     lines.push(`  ${text(basename(session.cwd))} · ${session.id}`)
@@ -194,6 +201,15 @@ async function main() {
       if (mode === 'status') break
       await new Promise(resolve => setTimeout(resolve, 30_000))
     } while (true)
+  } else if (mode === 'agents') {
+    // Switch an agent on or off for delegation: `agents off grok`.
+    const [setting, id] = args
+    if (!['on', 'off'].includes(setting) || !/^[a-z][a-z0-9]*$/.test(id ?? '') || args.length !== 2) throw new Error('usage')
+    const config = readConfig()
+    const off = new Set(Array.isArray(config.disabledAgents) ? config.disabledAgents : [])
+    setting === 'off' ? off.add(id) : off.delete(id)
+    write(configFile, { ...config, disabledAgents: [...off] })
+    process.stdout.write(`Delegation ${id}: ${setting}\n`)
   } else if (mode === 'alerts') {
     const [setting, target = 'all'] = args
     const kinds = ['ask', 'done', 'relay', 'limit']
@@ -209,7 +225,7 @@ async function main() {
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   main().catch(() => {
     // HTTP/subprocess errors can contain credentials; never echo them.
-    process.stderr.write('leviro-agent-watcher: unable to run. Usage: codex.mjs status|watch [--session ID], alerts on|off [channel|kind], hook, poll\n')
+    process.stderr.write('leviro-agent-watcher: unable to run. Usage: codex.mjs status|watch [--session ID], alerts on|off [channel|kind], agents on|off <agent>, hook, poll\n')
     process.exitCode = 1
   })
 }
