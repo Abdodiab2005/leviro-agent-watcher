@@ -5,6 +5,7 @@ import type {
   AgentRow,
   AlertKind,
   AlertPrefs,
+  DelegateAgent,
   FinishedRun,
   LimitWindow,
   PlanItem,
@@ -17,7 +18,12 @@ const PANE = 'agent-watch'
 const TITLE = 'Agents'
 const POLL_MS = 30_000
 // A main turn shorter than this ends while the person still watches.
-const FINISH_ALERT_MS = 15_000
+const FINISH_ALERT_MS = 90_000
+// Alerts of one kind closer than this are one alert: a burst of permission
+// prompts, or turns that end a minute apart, is a single ping.
+const KIND_GAP_MS: Record<AlertKind, number> = { ask: 20_000, done: 3 * 60_000, relay: 0, limit: 0 }
+// The same title and text is not sent again inside this time.
+const REPEAT_MS = 10 * 60_000
 const WARN_PERCENT = 90
 // The Claude desktop app's icon, found by name in the icon theme where it is installed.
 const ICON = 'claude-desktop'
@@ -30,6 +36,9 @@ const snapshot = atom({ plugin: 'agent-watch', key: 'snapshot' } as const, null,
 const claude = atom({ plugin: 'agent-watch', key: 'claude' } as const, [], { shape: 'claude-1' })
 const plan = atom({ plugin: 'agent-watch', key: 'plan' } as const, [], { shape: 'plan-1' })
 const subagents = atom({ plugin: 'agent-watch', key: 'subagents' } as const, [], { shape: 'subagents-1' })
+const disabledAgents = atom({ plugin: 'agent-watch', key: 'disabledAgents' } as const, [] as string[], {
+  shape: 'disabled-agents-1',
+})
 const isNotifying = atom({ plugin: 'agent-watch', key: 'isNotifying' } as const, true)
 const alertPrefs = atom({ plugin: 'agent-watch', key: 'alerts' } as const, { channels: [], off: [] } as AlertPrefs, {
   shape: 'alerts-1',
@@ -68,6 +77,18 @@ function tone(percent: number): 'error' | 'warning' | 'success' {
   if (percent >= WARN_PERCENT) return 'error'
   if (percent >= 70) return 'warning'
   return 'success'
+}
+
+// The pane keeps the plan short: the finished steps behind the current one
+// fold away, and the steps after it show up to the row budget.
+const PLAN_ROWS = 8
+
+function visiblePlan(items: readonly PlanItem[]): PlanItem[] {
+  if (items.length <= PLAN_ROWS) return [...items]
+  const current = Math.max(0, items.findIndex(item => item.status === 'in_progress'))
+  const first = items.findIndex(item => item.status !== 'completed')
+  const from = Math.max(0, Math.min(current === 0 ? Math.max(first, 0) : current, items.length - PLAN_ROWS) - 1)
+  return items.slice(from, from + PLAN_ROWS)
 }
 
 function firstLine(text: string): string {
@@ -149,7 +170,7 @@ async function desktop($: EngineInterface, title: string, body: string): Promise
 // to `register` alone. They live in this module's memory, go only to the ntfy
 // server set up and to api.telegram.org, and are never stored, drawn or
 // returned.
-type Config = { ntfyUrl?: string; telegramChatId?: string; off?: string[] }
+type Config = { ntfyUrl?: string; telegramChatId?: string; off?: string[]; disabledAgents?: string[] }
 
 let telegramToken: string | undefined
 let ntfyToken: string | undefined
@@ -260,6 +281,17 @@ async function refreshAlerts($: EngineInterface): Promise<void> {
     off: config.off ?? [],
   }
   await update($, alertPrefs, () => prefs)
+  await update($, disabledAgents, () => config.disabledAgents ?? [])
+}
+
+// An agent switched off here is not dispatched to (the Bash hook refuses its
+// relay) and its limits are not read; the collector reads the same file.
+async function toggleAgent($: EngineInterface, id: string): Promise<void> {
+  const config = await readConfig($)
+  const off = config.disabledAgents ?? []
+  await writeConfig($, { ...config, disabledAgents: off.includes(id) ? off.filter(one => one !== id) : [...off, id] })
+  await refreshAlerts($)
+  await collect($)
 }
 
 async function toggleAlert($: EngineInterface, id: string): Promise<void> {
@@ -269,10 +301,19 @@ async function toggleAlert($: EngineInterface, id: string): Promise<void> {
   await refreshAlerts($)
 }
 
+const lastSent = new Map<string, number>()
+const lastOfKind = new Map<AlertKind, number>()
+
 async function alert($: EngineInterface, kind: AlertKind, title: string, body: string): Promise<void> {
   if (!(await read($, isNotifying))) return
   const { ntfyUrl, telegramChatId, off = [] } = await readConfig($)
   if (off.includes(kind)) return
+  const now = await $.clock.now()
+  const same = `${kind}|${title}|${body}`
+  if (now - (lastSent.get(same) ?? -Infinity) < REPEAT_MS) return
+  if (now - (lastOfKind.get(kind) ?? -Infinity) < KIND_GAP_MS[kind]) return
+  lastSent.set(same, now)
+  lastOfKind.set(kind, now)
   await Promise.all([
     off.includes('desktop') ? undefined : desktop($, title, body),
     ntfyUrl === undefined || off.includes('ntfy') ? undefined : phone($, ntfyUrl, title, body),
@@ -330,9 +371,21 @@ function spentBy(row: AgentRow, model?: string): LimitWindow[] {
 // that have room; AGENT_WATCH_ALLOW=1 in the command lets it through.
 async function routeCheck($: EngineInterface, command: string): Promise<string | undefined> {
   const match = RELAY.exec(command)
-  if (match === null || /\bAGENT_WATCH_ALLOW=1\b/.test(command) || /\s--help\b/.test(command)) return undefined
+  if (match === null || /\s--help\b/.test(command)) return undefined
   const snap = await read($, snapshot)
   const now = await $.clock.now()
+  // A switch in the pane is the person's decision: AGENT_WATCH_ALLOW does not lift it.
+  const { disabledAgents: off = [] } = await readConfig($)
+  if (off.includes(match[1])) {
+    const names = new Map((snap?.delegates ?? []).map(one => [one.id, one.name]))
+    const enabled = (snap?.delegates ?? []).filter(one => one.hasCli && !off.includes(one.id)).map(one => one.name)
+    return [
+      `agent-watch stopped this dispatch: ${names.get(match[1]) ?? match[1]} is switched off for delegation.`,
+      enabled.length > 0 ? `Enabled agents: ${enabled.join(', ')}. Dispatch to one of them, or ask the user.` : 'No agent is enabled; ask the user.',
+      'The user turns it back on with its button in the Delegation row of the Agents pane.',
+    ].join(' ')
+  }
+  if (/\bAGENT_WATCH_ALLOW=1\b/.test(command)) return undefined
   if (snap === null || now - snap.at > 10 * 60_000) return undefined
   const row = snap.agents.find(one => one.id === match[1])
   if (row === undefined) return undefined
@@ -386,7 +439,6 @@ async function collect($: EngineInterface): Promise<void> {
     await update($, snapshot, () => kept)
     // The collector claimed these for this session alone: send each once.
     for (const one of alerts) {
-      $.ui.toast(one.body)
       await alert($, one.kind ?? 'relay', one.title, one.body)
     }
 
@@ -652,6 +704,7 @@ export const register: Register = (on, options) => {
     const busy = await read($, subagents)
     const notifying = await read($, isNotifying)
     const prefs = await read($, alertPrefs)
+    const off = await read($, disabledAgents)
     const outAts = snap?.forecasts ?? {}
 
     const rows: AgentRow[] = [
@@ -659,6 +712,7 @@ export const register: Register = (on, options) => {
         id: 'claude',
         name: 'Claude',
         windows: claudeWindows,
+        plan: snap?.claudePlan,
         note: claudeWindows.length === 0 ? 'no reading until the next reply' : undefined,
       },
       ...(snap?.agents ?? []),
@@ -692,6 +746,8 @@ export const register: Register = (on, options) => {
             <Text bold color={agent.isBlocked ? 'error' : undefined}>
               {agent.name}
             </Text>
+            <Text dimColor>{agent.plan === undefined ? '' : ` · ${agent.plan}`}</Text>
+            <Text color="error">{agent.isBlocked ? '  limit reached' : ''}</Text>
             <Text dimColor>
               {agent.lastActiveAt === undefined ? '' : `  active ${span(now - agent.lastActiveAt)} ago`}
             </Text>
@@ -772,6 +828,17 @@ export const register: Register = (on, options) => {
       )
     }
 
+    // One switch per agent with a delegate skill: off, Claude cannot dispatch to it.
+    const agentSwitch = (agent: DelegateAgent) => {
+      const isOn = !off.includes(agent.id)
+      return (
+        <Button key={`agent-${agent.id}`} onPress={() => toggleAgent($, agent.id)}>
+          <Text color={isOn ? 'success' : 'error'}>{isOn ? '✓' : '✗'}</Text>
+          <Text dimColor={!isOn || !agent.hasCli}>{` ${agent.name}${agent.hasCli ? '' : ' (no CLI)'}`}</Text>
+        </Button>
+      )
+    }
+
     const runCount = (snap?.runs.length ?? 0) + busy.length
     const doneCount = items.filter(item => item.status === 'completed').length
 
@@ -792,7 +859,18 @@ export const register: Register = (on, options) => {
           <Text bold>{items.length === 0 ? 'Plan' : `Plan · ${doneCount}/${items.length} done`}</Text>
         </Box>
         {items.length === 0 && <Text dimColor> no todo or task list yet</Text>}
-        {items.map(planLine)}
+        {visiblePlan(items).map(planLine)}
+        {items.length > PLAN_ROWS && (
+          <Text dimColor>{`  … ${items.length - visiblePlan(items).length} more (${doneCount} done)`}</Text>
+        )}
+
+        <Box marginTop={1}>
+          <Text bold>Delegation</Text>
+        </Box>
+        {(snap?.delegates ?? []).length === 0 && <Text dimColor> no delegate skill found</Text>}
+        <Box flexWrap="wrap" columnGap={1}>
+          {(snap?.delegates ?? []).map(agentSwitch)}
+        </Box>
 
         <Box marginTop={1}>
           <Text bold>Alerts </Text>

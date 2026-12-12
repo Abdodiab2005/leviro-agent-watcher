@@ -4,8 +4,9 @@ A Claude Code mod for people who run Claude Code as an orchestrator and hand
 implementation work to other coding agents (Codex, Antigravity, Grok) through
 the `*-delegate` skills. It keeps a pane beside the chat that shows:
 
-- **Limits**: the 5-hour and weekly usage of each agent, with a bar, the time
-  until the window resets, and a forecast (`⚠ out 2d7h`) when the average
+- **Limits**: the 5-hour and weekly usage of each agent, with its plan
+  (`Codex · Plus`, `Claude · Max 5x`), a bar, the time until the window
+  resets, and a forecast (`⚠ out 2d7h`) when the average
   pace since the window opened, idle hours included, would use it up before it
   resets. A window less than a fifth gone gets no forecast yet, and
   Antigravity's buckets, which refill as they go, get none.
@@ -18,18 +19,31 @@ the `*-delegate` skills. It keeps a pane beside the chat that shows:
 It also sends alerts, to the desktop and optionally to your phone through
 [ntfy](https://ntfy.sh), a Telegram bot, or both, when:
 
-- Claude asks you a question or needs a permission;
-- Claude finishes a turn that took 15 seconds or more;
-- a relay finishes, or seems stuck (no file change for 20 minutes);
-- any limit passes 90%, or is forecast to run out before it resets.
+- Claude asks you a question or needs a permission (a burst of prompts within
+  20 seconds is one alert);
+- Claude finishes a turn that took 90 seconds or more (at most one alert in 3
+  minutes);
+- a relay that ran a minute or more finishes, a relay fails at any length, or
+  a relay seems stuck (no file change for 20 minutes; one alert per relay);
+- a limit passes 90% (once until it falls under 80%), or is forecast to run
+  out before it resets (once per window).
 
-With several Claude sessions open, each machine-wide alert (a relay, a limit)
-is sent once, not once per session.
+The same title and text is never sent twice in 10 minutes. With several Claude
+sessions open, each machine-wide alert (a relay, a limit) is sent once, not
+once per session.
+
+A **Delegation** row in the pane lists every agent that has a `<agent>-delegate`
+skill on the machine (in `~/.claude/skills` or `~/.agents/skills`), with a
+button to switch each one on or off. A switched-off agent is not dispatched to:
+the Bash hook refuses its `relay.mjs` call and names the agents still enabled,
+and `AGENT_WATCH_ALLOW=1` does not lift it. Its limits are not read either, so
+it costs no call. An agent whose CLI is not on `PATH` shows `(no CLI)`. The
+switches are kept in `~/.config/agent-watch/config.json` as `disabledAgents`.
 
 Finally, it routes delegated work by limits: when Claude starts a relay for an
 agent whose limit is past 90%, the call is refused with a message naming the
 agents that still have room. Prefix the command with `AGENT_WATCH_ALLOW=1` to
-dispatch anyway.
+dispatch anyway (this lifts the limit check only, not a Delegation switch).
 
 ## Install
 
@@ -75,15 +89,27 @@ Anywhere else, run `/agent-watch`.
 
 | Agent | Source |
 | --- | --- |
-| Claude | Claude Code's own rate-limit readings for the session (subscription accounts) |
-| Codex | the `rate_limits` the Codex CLI writes into `~/.codex/sessions/**/rollout-*.jsonl` |
+| Claude | Claude Code's own rate-limit readings for the session (subscription accounts); the plan from `claude auth status` |
+| Codex | the live `account/rateLimits/read` of `codex app-server` (JSON-RPC on stdio), cached for 90 seconds (45 while a codex relay runs), with the plan and any limit-reached state; the newest window in the `~/.codex/sessions` logs when the live read fails, marked as a log reading |
 | Antigravity | `agy -p "/usage" --output-format json`, cached for 5 minutes (1 minute while an agy relay runs) |
-| Grok | the billing endpoint the Grok CLI itself calls, `https://cli-chat-proxy.grok.com/v1/billing?format=credits`, cached for 5 minutes |
+| Grok | the billing endpoint the Grok CLI itself calls, `https://cli-chat-proxy.grok.com/v1/billing?format=credits`, cached for 5 minutes; see below |
+
+The Codex logs hold only the reading of the last model call, from whichever
+session wrote last, so they can be hours old; since 0.5.0 they are a fallback,
+not the source.
 
 The Grok reading uses the login token in `~/.grok/auth.json`. The token is read
 inside the collector process, sent only to xAI, and never printed or cached.
 The collector never refreshes it: when it has expired, the pane asks you to run
-`grok` once. The Grok endpoint is undocumented and may change without notice.
+`grok` once. Free Grok Build accounts get no usage percent from that endpoint:
+the pane then says there is no meter, and shows Grok as at its limit (`Free`,
+`limit reached`) for 30 minutes after a Grok relay ends on a usage-limit or too-many-requests error,
+which also makes dispatch to Grok refuse. The Grok endpoint is undocumented and
+may change without notice.
+
+OpenCode has no usage window to read (its models are billed by their own
+provider), so it has no limits row; its relays still appear under Running and
+send relay alerts.
 
 Relays are found by their process (`<agent>-delegate/scripts/relay.mjs`), and a
 finished relay's status and touched files come from the `result.json` in its

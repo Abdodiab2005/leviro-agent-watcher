@@ -1,7 +1,7 @@
 // Reads the usage records the delegate agents keep on this machine and the
 // relay processes running now, and prints one JSON snapshot on stdout.
 // Every reader is read-only and fails soft: a missing CLI gives a note.
-import { execFileSync } from 'node:child_process'
+import { execFileSync, spawn } from 'node:child_process'
 import {
   closeSync,
   existsSync,
@@ -61,63 +61,180 @@ function windowLabel(minutes) {
   return minutes % 1440 === 0 ? `${minutes / 1440}d` : `${Math.round(minutes / 60)}h`
 }
 
-// Codex writes a token_count event with `rate_limits` after each model call:
-// primary is the 5-hour window, secondary the weekly one.
-function codex() {
-  const row = { id: 'codex', name: 'Codex', windows: [] }
+// Codex answers its own limits live: `codex app-server` speaks JSON-RPC on
+// stdio, and `account/rateLimits/read` returns the 5-hour and weekly windows
+// for the signed-in account, plus the plan. The rollout logs are a fallback
+// only, because they hold the reading of the last model call: hours old, and
+// from whichever session wrote last.
+const CACHE = join(process.env.XDG_CACHE_HOME || join(HOME, '.cache'), 'agent-watch')
+const PLAN_NAMES = { prolite: 'Pro Lite', promax: 'Pro Max', edu_plus: 'Edu Plus', edu_pro: 'Edu Pro', sci_plus: 'Sci Plus' }
+
+function planName(plan) {
+  if (typeof plan !== 'string' || plan === '' || plan === 'unknown') return undefined
+  return PLAN_NAMES[plan] ?? plan.charAt(0).toUpperCase() + plan.slice(1).replace(/_/g, ' ')
+}
+
+function codexRpc(timeoutMs = 12_000) {
+  return new Promise((resolve, reject) => {
+    const child = spawn('codex', ['app-server'], {
+      stdio: ['pipe', 'pipe', 'ignore'],
+      env: { ...process.env, PATH: `${process.env.PATH ?? ''}${delimiter}${join(HOME, '.local', 'bin')}` },
+      shell: process.platform === 'win32',
+      windowsHide: true,
+    })
+    let buffer = ''
+    const timer = setTimeout(() => finish(new Error('codex app-server did not answer')), timeoutMs)
+    function finish(error, value) {
+      clearTimeout(timer)
+      child.kill()
+      error ? reject(error) : resolve(value)
+    }
+    child.on('error', finish)
+    child.on('exit', () => finish(new Error('codex app-server exited')))
+    child.stdout.on('data', chunk => {
+      buffer += chunk
+      let at
+      while ((at = buffer.indexOf('\n')) >= 0) {
+        const line = buffer.slice(0, at)
+        buffer = buffer.slice(at + 1)
+        if (!line.includes('"id":2')) continue
+        try {
+          const message = JSON.parse(line)
+          if (message.error) finish(new Error(String(message.error.message ?? 'rate-limit read refused').slice(0, 80)))
+          else finish(undefined, message.result)
+        } catch {
+          // Not the reply: wait for the next line.
+        }
+      }
+    })
+    const send = message => child.stdin.write(`${JSON.stringify(message)}\n`)
+    send({ id: 1, method: 'initialize', params: { clientInfo: { name: 'agent-watch', title: 'agent-watch', version: '0.5.0' } } })
+    send({ method: 'initialized' })
+    send({ id: 2, method: 'account/rateLimits/read' })
+  })
+}
+
+async function codexLive(isBusy) {
+  const cachePath = join(CACHE, 'codex-live.json')
+  const maxAgeMs = isBusy ? 45_000 : 90_000
+  if (NOW - mtime(cachePath) < maxAgeMs) return JSON.parse(readFileSync(cachePath, 'utf8'))
+  const result = await codexRpc()
+  if (!result?.rateLimits) throw new Error('codex answered no rate limits')
+  mkdirSync(CACHE, { recursive: true })
+  writeFileSync(cachePath, JSON.stringify(result))
+  return result
+}
+
+function codexWindows(snapshot, prefix) {
+  const windows = []
+  for (const one of [snapshot?.primary, snapshot?.secondary]) {
+    if (!one) continue
+    const minutes = one.windowDurationMins ?? one.window_minutes
+    const resetsAtSec = one.resetsAt ?? one.resets_at
+    const resetsAt = resetsAtSec ? resetsAtSec * 1000 : undefined
+    const hasReset = resetsAt !== undefined && resetsAt < NOW
+    windows.push({
+      label: `${prefix}${windowLabel(minutes)}`,
+      percentUsed: hasReset ? 0 : (one.usedPercent ?? one.used_percent),
+      resetsAt: hasReset ? undefined : resetsAt,
+      windowMs: minutes ? minutes * 60_000 : undefined,
+    })
+  }
+  return windows
+}
+
+// Fallback: the newest reading of each window across the latest rollout logs.
+// A newer window has a later `resets_at`, so that, not the file's age, picks it.
+function codexFromLogs(row) {
   const root = join(HOME, '.codex', 'sessions')
   if (!existsSync(root)) return { ...row, note: 'no ~/.codex/sessions' }
-
   const files = []
   for (let back = 0; back < 8; back += 1) {
     const day = new Date(NOW - back * 24 * HOUR)
-    const dir = join(
-      root,
-      String(day.getFullYear()),
-      String(day.getMonth() + 1).padStart(2, '0'),
-      String(day.getDate()).padStart(2, '0'),
-    )
+    const dir = join(root, String(day.getFullYear()), String(day.getMonth() + 1).padStart(2, '0'), String(day.getDate()).padStart(2, '0'))
     for (const entry of list(dir)) {
-      if (entry.isFile() && entry.name.endsWith('.jsonl')) {
-        const path = join(dir, entry.name)
-        files.push({ path, mtimeMs: mtime(path) })
-      }
+      if (entry.isFile() && entry.name.endsWith('.jsonl')) files.push({ path: join(dir, entry.name), mtimeMs: mtime(join(dir, entry.name)) })
     }
   }
   files.sort((a, b) => b.mtimeMs - a.mtimeMs)
-  if (files.length > 0) row.lastActiveAt = files[0].mtimeMs
-
-  for (const file of files.slice(0, 6)) {
+  const best = [undefined, undefined]
+  for (const file of files.slice(0, 12)) {
     const lines = tail(file.path).split('\n')
     for (let i = lines.length - 1; i >= 0; i -= 1) {
       if (!lines[i].includes('"rate_limits":{')) continue
       try {
-        const limits = JSON.parse(lines[i]).payload?.rate_limits
+        const event = JSON.parse(lines[i])
+        const limits = event.payload?.rate_limits
         if (!limits) continue
-        for (const one of [limits.primary, limits.secondary]) {
-          if (!one) continue
-          const resetsAt = one.resets_at ? one.resets_at * 1000 : undefined
-          const hasReset = resetsAt !== undefined && resetsAt < NOW
-          row.windows.push({
-            label: windowLabel(one.window_minutes),
-            percentUsed: hasReset ? 0 : one.used_percent,
-            resetsAt: hasReset ? undefined : resetsAt,
-            windowMs: one.window_minutes * 60_000,
-          })
-        }
-        return row
+        const at = Date.parse(event.timestamp) || file.mtimeMs
+        ;[limits.primary, limits.secondary].forEach((one, slot) => {
+          if (!one) return
+          const mine = { one, at, plan: limits.plan_type }
+          const held = best[slot]
+          if (held === undefined || (one.resets_at ?? 0) > (held.one.resets_at ?? 0) || ((one.resets_at ?? 0) === (held.one.resets_at ?? 0) && at > held.at)) best[slot] = mine
+        })
+        break
       } catch {
         // A line cut by the tail read: try the one before it.
       }
     }
   }
-  return { ...row, note: 'no rate-limit reading in the last 8 days' }
+  const found = best.filter(Boolean)
+  if (found.length === 0) return { ...row, note: 'no rate-limit reading in the last 8 days' }
+  const age = NOW - Math.max(...found.map(one => one.at))
+  return {
+    ...row,
+    plan: planName(found.find(one => one.plan)?.plan) ?? codexPlanFromLogin(),
+    windows: codexWindows({ primary: best[0]?.one, secondary: best[1]?.one }, ''),
+    note: `from session logs, ${Math.round(age / 60_000)} min old; live read failed`,
+  }
+}
+
+// The plan claim of the login token: decoded here, never printed.
+function codexPlanFromLogin() {
+  try {
+    const token = JSON.parse(readFileSync(join(HOME, '.codex', 'auth.json'), 'utf8')).tokens?.id_token
+    const claims = JSON.parse(Buffer.from(token.split('.')[1], 'base64url').toString('utf8'))
+    return planName(claims['https://api.openai.com/auth']?.chatgpt_plan_type)
+  } catch {
+    return undefined
+  }
+}
+
+async function codex(runs) {
+  const row = { id: 'codex', name: 'Codex', windows: [] }
+  row.lastActiveAt = mtime(join(HOME, '.codex', 'history.jsonl')) || undefined
+  let live
+  try {
+    live = await codexLive(runs.some(run => run.agent === 'codex'))
+  } catch (error) {
+    return { ...codexFromLogs(row), liveError: String(error?.message ?? error).slice(0, 60) }
+  }
+  const main = live.rateLimitsByLimitId?.codex ?? live.rateLimits
+  const windows = codexWindows(main, '')
+  for (const [id, other] of Object.entries(live.rateLimitsByLimitId ?? {})) {
+    if (id === (main.limitId ?? 'codex')) continue
+    windows.push(...codexWindows(other, `${other.limitName ?? id} `))
+  }
+  const credits = main.credits?.unlimited ? 'unlimited credits' : main.credits?.hasCredits ? `credits ${main.credits.balance}` : undefined
+  const resets = live.rateLimitResetCredits?.availableCount
+  const notes = [
+    main.rateLimitReachedType ? `limit reached: ${String(main.rateLimitReachedType).replace(/_/g, ' ')}` : undefined,
+    credits,
+    resets > 0 ? `${resets} free reset${resets === 1 ? '' : 's'} available` : undefined,
+  ].filter(Boolean)
+  return {
+    ...row,
+    plan: planName(main.planType) ?? codexPlanFromLogin(),
+    windows,
+    isBlocked: Boolean(main.rateLimitReachedType) || live.ordinaryUsageAllowed === false || undefined,
+    note: notes.length > 0 ? notes.join(' · ') : undefined,
+  }
 }
 
 // `agy -p /usage --output-format json` prints agy's own quota summary: per
 // model group, a 5-hour and a weekly bucket with the fraction left. It takes
 // about 4 s, so its answer is cached; a running agy relay shortens the cache.
-const CACHE = join(process.env.XDG_CACHE_HOME || join(HOME, '.cache'), 'agent-watch')
 const GROUP_LABELS = { 'Gemini Models': 'Gemini', 'Claude and GPT models': 'Claude/GPT', 'Gemini 4 Argon': 'Argon' }
 
 function agyUsage(isBusy) {
@@ -166,13 +283,20 @@ function antigravity(runs) {
   return row
 }
 
-// Grok keeps its weekly allowance on xAI's server. The billing endpoint the
-// Grok CLI calls answers it for the login token in ~/.grok/auth.json. The
-// token stays in this process: it is sent only to xAI and never printed. An
-// expired token is reported; refreshing it is left to the grok CLI, which
-// owns the refresh token.
+// Grok keeps its allowance on xAI's server. The billing endpoint the Grok CLI
+// calls answers for the login token in ~/.grok/auth.json. The token stays in
+// this process: it is sent only to xAI and never printed. Since Grok Build
+// 1.0.10x the answer for a free account carries no usage percent, only the
+// period and the on-demand fields; the CLI says the limit was reached only
+// when a run hits it. So a percent is drawn when the endpoint sends one, and
+// otherwise a relay that failed on the limit marks Grok as at its limit for
+// GROK_LIMIT_MS. The grok CLI owns the refresh token, so a login that expired
+// is refreshed by running `grok` once.
 const GROK_BILLING = 'https://cli-chat-proxy.grok.com/v1/billing?format=credits'
 const PERIOD_LABELS = { USAGE_PERIOD_TYPE_WEEKLY: 'week', USAGE_PERIOD_TYPE_MONTHLY: 'month' }
+const GROK_LIMIT = /usage limit|rate limit|limit for now|too many requests|resource-exhausted/i
+// xAI's free tier answers the limit in bursts (a run works, the next is refused), so a refusal marks Grok for half an hour only.
+const GROK_LIMIT_MS = 30 * 60_000
 
 async function grokBilling(isBusy) {
   const cachePath = join(CACHE, 'grok-billing.json')
@@ -191,10 +315,25 @@ async function grokBilling(isBusy) {
   if (response.status === 401 || response.status === 403) return { note: 'login refused; run grok once to refresh it' }
   if (!response.ok) return { note: `billing answered HTTP ${response.status}` }
   const config = (await response.json()).config
-  if (typeof config?.creditUsagePercent !== 'number') return { note: 'billing answered no usage figure' }
+  if (config === undefined || typeof config !== 'object') return { note: 'billing answered no usage record' }
   mkdirSync(CACHE, { recursive: true })
   writeFileSync(cachePath, JSON.stringify(config))
   return { config }
+}
+
+// The newest grok relay result in the default relay folder or the marker the
+// relays this collector watched left: did it end on the usage limit?
+function grokLimitHit() {
+  let newest = readJson(join(CACHE, 'grok-limit.json'), undefined)
+  for (const entry of list(RELAY_TMP)) {
+    const result = readJson(join(RELAY_TMP, entry.name, 'result.json'), undefined)
+    if (result?.tool !== 'grok') continue
+    const at = Date.parse(result.finishedAt)
+    if (newest === undefined || at > newest.at) {
+      newest = { at, isLimit: result.status !== 'completed' && GROK_LIMIT.test(String(result.stderrTail ?? '')) }
+    }
+  }
+  return newest?.isLimit && NOW - newest.at < GROK_LIMIT_MS ? newest : undefined
 }
 
 async function grok(runs) {
@@ -211,16 +350,61 @@ async function grok(runs) {
   if (!existsSync(join(HOME, '.grok', 'auth.json'))) return { ...row, note: 'no ~/.grok/auth.json' }
 
   const { config, note } = await grokBilling(runs.some(run => run.agent === 'grok'))
-  if (config === undefined) return { ...row, note }
+  const hit = grokLimitHit()
+  if (config === undefined) {
+    return hit === undefined
+      ? { ...row, note }
+      : { ...row, isBlocked: true, windows: [{ label: 'quota', percentUsed: 100 }], note: `limit reached ${span(NOW - hit.at)} ago; ${note}` }
+  }
   const end = Date.parse(config.currentPeriod?.end ?? config.billingPeriodEnd)
   const start = Date.parse(config.currentPeriod?.start ?? config.billingPeriodStart)
-  row.windows.push({
-    label: PERIOD_LABELS[config.currentPeriod?.type] ?? 'period',
-    percentUsed: config.creditUsagePercent,
-    resetsAt: end > NOW ? end : undefined,
-    windowMs: end > start ? end - start : undefined,
-  })
-  return row
+  const label = PERIOD_LABELS[config.currentPeriod?.type] ?? 'period'
+  if (typeof config.creditUsagePercent === 'number') {
+    row.windows.push({
+      label,
+      percentUsed: config.creditUsagePercent,
+      resetsAt: end > NOW ? end : undefined,
+      windowMs: end > start ? end - start : undefined,
+    })
+    return row
+  }
+  if (hit !== undefined) {
+    return {
+      ...row,
+      plan: 'Free',
+      isBlocked: true,
+      windows: [{ label: 'quota', percentUsed: 100 }],
+      note: `free plan limit reached ${span(NOW - hit.at)} ago`,
+    }
+  }
+  return { ...row, note: `no usage meter on this plan; the limit shows once a run hits it${end > NOW ? ` (period resets in ${span(end - NOW)})` : ''}` }
+}
+
+// The agents this machine can delegate to: each `<agent>-delegate` skill
+// folder (Claude's or the shared agents folder) names one, and the agent's CLI
+// on PATH says whether it can run. Without any skill folder found (an
+// unusual install), the three agents with a limit reader are assumed.
+const CONFIG = join(HOME, '.config', 'agent-watch', 'config.json')
+const AGENT_NAMES = { codex: 'Codex', agy: 'Antigravity', grok: 'Grok', opencode: 'OpenCode' }
+const READABLE = ['codex', 'agy', 'grok']
+
+function hasCommand(name) {
+  const dirs = [...(process.env.PATH ?? '').split(delimiter), join(HOME, '.local', 'bin'), join(HOME, '.opencode', 'bin'), join(HOME, '.grok', 'bin')]
+  const names = process.platform === 'win32' ? ['', '.exe', '.cmd', '.bat'].map(ext => `${name}${ext}`) : [name]
+  return dirs.some(dir => dir !== '' && names.some(one => existsSync(join(dir, one))))
+}
+
+function findDelegates() {
+  const ids = new Set()
+  for (const root of [join(HOME, '.claude', 'skills'), join(HOME, '.agents', 'skills')]) {
+    for (const entry of list(root)) {
+      const match = /^([a-z][a-z0-9]*)-delegate$/.exec(entry.name)
+      if (match !== null && existsSync(join(root, entry.name, 'SKILL.md'))) ids.add(match[1])
+    }
+  }
+  if (ids.size === 0) READABLE.forEach(id => ids.add(id))
+  const rank = id => (Object.keys(AGENT_NAMES).indexOf(id) + 1 || 99)
+  return [...ids].sort((a, b) => rank(a) - rank(b) || a.localeCompare(b)).map(id => ({ id, name: AGENT_NAMES[id] ?? id, hasCli: hasCommand(id) }))
 }
 
 // Each delegate skill runs `<agent>-delegate/scripts/relay.mjs` until its
@@ -353,6 +537,13 @@ const runKey = run => `${run.pid}-${run.agent}-${run.brief}`
 
 function summarize(run) {
   const result = run.outDir ? readJson(join(run.outDir, 'result.json'), {}) : {}
+  if (run.agent === 'grok' && typeof result.status === 'string') {
+    // The default relay folder is scanned too; this covers a custom --out-dir.
+    writeJson(join(CACHE, 'grok-limit.json'), {
+      at: Date.parse(result.finishedAt) || NOW,
+      isLimit: result.status !== 'completed' && GROK_LIMIT.test(String(result.stderrTail ?? '')),
+    })
+  }
   return {
     agent: run.agent,
     repo: run.repo,
@@ -398,26 +589,70 @@ function forecasts(rows) {
   return found
 }
 
+// One warn alert per crossing of WARN_PERCENT: the window must fall 10 points
+// under it (a reset, or real relief) before it can warn again. A window's own
+// reset time is not part of the key, because Antigravity's moves with use and
+// would send the same warning every poll. A forecast is sent once per window
+// instance, and not at all once the window is past WARN_PERCENT, where the
+// warn alert already said more. The claim file keeps two sessions that read
+// the state at the same time from both sending.
+const LIMIT_STATE = join(CACHE, 'limit-alerts.json')
+
 function limitAlerts(rows, outAts) {
   const alerts = []
+  const state = readJson(LIMIT_STATE, {})
   for (const row of rows) {
     for (const window of row.windows) {
-      const period = window.resetsAt ?? `day-${Math.floor(NOW / DAY)}`
+      const key = `${row.id}|${window.label}`
+      const mine = (state[key] ??= { episode: 0, warned: false })
       const reset = window.resetsAt === undefined ? '' : `, resets in ${span(window.resetsAt - NOW)}`
-      if (window.percentUsed >= WARN_PERCENT && claim(`warn-${row.id}-${window.label}-${period}`)) {
-        alerts.push({ kind: 'limit', title: 'Usage limit close', body: `${row.name} ${window.label} limit at ${Math.round(window.percentUsed)}%${reset}` })
+      if (window.percentUsed >= WARN_PERCENT) {
+        if (!mine.warned && claim(`warn-${row.id}-${window.label}-${mine.episode}`)) {
+          alerts.push({ kind: 'limit', title: 'Usage limit close', body: `${row.name} ${window.label} limit at ${Math.round(window.percentUsed)}%${reset}` })
+        }
+        mine.warned = true
+      } else if (window.percentUsed < WARN_PERCENT - 10 && mine.warned) {
+        mine.warned = false
+        mine.episode += 1
       }
-      const outAt = outAts[`${row.id}|${window.label}`]
-      if (outAt !== undefined && window.percentUsed >= 50 && claim(`forecast-${row.id}-${window.label}-${period}`)) {
-        alerts.push({
-          kind: 'limit',
-          title: 'Usage limit forecast',
-          body: `${row.name} ${window.label} runs out in ~${span(outAt - NOW)} at this pace${reset}`,
-        })
+      const outAt = outAts[key]
+      const instance = window.resetsAt === undefined ? undefined : Math.floor(window.resetsAt / HOUR)
+      if (outAt !== undefined && instance !== undefined && window.percentUsed >= 50 && window.percentUsed < WARN_PERCENT && mine.forecast !== instance) {
+        mine.forecast = instance
+        if (claim(`forecast-${row.id}-${window.label}-${instance}`)) {
+          alerts.push({
+            kind: 'limit',
+            title: 'Usage limit forecast',
+            body: `${row.name} ${window.label} runs out in ~${span(outAt - NOW)} at this pace${reset}`,
+          })
+        }
       }
     }
   }
+  writeJson(LIMIT_STATE, state)
   return alerts
+}
+
+// Claude's plan, from the sign-in the CLI reports; the rate-limit tier in
+// ~/.claude.json tells Max 5x from Max 20x. Cached for an hour.
+function claudePlan() {
+  const cachePath = join(CACHE, 'claude-plan.json')
+  if (NOW - mtime(cachePath) < HOUR) return readJson(cachePath, {}).plan
+  let plan
+  try {
+    const status = JSON.parse(execFileSync('claude', ['auth', 'status'], { encoding: 'utf8', timeout: 10_000, windowsHide: true }))
+    const type = status.subscriptionType ?? status.planTier
+    if (typeof type === 'string' && type !== '') {
+      const account = readJson(join(HOME, '.claude.json'), {}).oauthAccount ?? {}
+      const tier = `${account.userRateLimitTier ?? ''} ${account.organizationRateLimitTier ?? ''}`.match(/max_(\d+x)/)?.[1]
+      plan = `${type.charAt(0).toUpperCase()}${type.slice(1)}${tier ? ` ${tier}` : ''}`
+    }
+  } catch {
+    // No claude on PATH, or signed in by API key: no plan to show.
+  }
+  mkdirSync(CACHE, { recursive: true })
+  writeFileSync(cachePath, JSON.stringify({ plan }))
+  return plan
 }
 
 // The session passes Claude's own windows, which only it can read.
@@ -438,11 +673,19 @@ try {
   error = `process list failed: ${String(failure?.message ?? failure).slice(0, 80)}`
 }
 for (const run of running) run.progressAt = progressAt(run)
-const agents = [
-  await safe('codex', 'Codex', codex),
-  await safe('agy', 'Antigravity', () => antigravity(running)),
-  await safe('grok', 'Grok', () => grok(running)),
-]
+const delegates = findDelegates()
+const disabled = new Set(readJson(CONFIG, {}).disabledAgents ?? [])
+const readers = {
+  codex: () => safe('codex', 'Codex', () => codex(running)),
+  agy: () => safe('agy', 'Antigravity', () => antigravity(running)),
+  grok: () => safe('grok', 'Grok', () => grok(running)),
+}
+// Only an agent that has a delegate skill, has its CLI installed and is not
+// switched off in the pane is read: a switched-off agent costs no call.
+const agents = []
+for (const one of delegates) {
+  if (readers[one.id] !== undefined && one.hasCli && !disabled.has(one.id)) agents.push(await readers[one.id]())
+}
 
 const alerts = []
 let outAts = {}
@@ -450,6 +693,8 @@ try {
   pruneClaims()
   if (error === undefined) {
     for (const done of endedRuns(running)) {
+      // A completed run under a minute was watched start to end: no alert for it.
+      if (done.status === 'completed' && done.endedAt - done.startedAt < 60_000) continue
       const files = done.files === undefined ? '' : ` · ${done.files} file${done.files === 1 ? '' : 's'}`
       alerts.push({
         kind: 'relay',
@@ -460,7 +705,7 @@ try {
   }
   for (const run of running) {
     const idleMs = NOW - run.progressAt
-    if (NOW - run.startedAt >= STALL_MS && idleMs >= STALL_MS && claim(`stuck-${runKey(run)}-${Math.floor(run.progressAt / 60_000)}`)) {
+    if (NOW - run.startedAt >= STALL_MS && idleMs >= STALL_MS && claim(`stuck-${runKey(run)}`)) {
       alerts.push({ kind: 'relay', title: `${run.agent} may be stuck`, body: `${run.repo} · ${run.brief}: no file change for ${span(idleMs)}` })
     }
   }
@@ -471,4 +716,10 @@ try {
   error = `alerts failed: ${String(failure?.message ?? failure).slice(0, 80)}`
 }
 const finished = readJson(FINISHED, []).filter(done => NOW - done.endedAt < HOUR).slice(0, 3)
-process.stdout.write(JSON.stringify({ at: NOW, agents, runs: running, finished, forecasts: outAts, alerts, error }))
+let claudePlanName
+try {
+  claudePlanName = claudePlan()
+} catch {
+  // The pane draws Claude without a plan.
+}
+process.stdout.write(JSON.stringify({ at: NOW, agents, delegates, runs: running, finished, forecasts: outAts, alerts, error, claudePlan: claudePlanName }))
